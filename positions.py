@@ -20,7 +20,8 @@ def generate_positions():
     for (_, _, filenames) in walk(output_dir):
         files.extend([x for x in filenames if x.endswith("svg")])
 
-    with open("surah.json") as fp:
+    surahs_file = path.join(path.dirname(path.realpath(__file__)), "surah.json")
+    with open(surahs_file) as fp:
         surahs = json.load(fp)
 
     surah_index = 0
