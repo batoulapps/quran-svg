@@ -62,7 +62,7 @@ python verify_text.py --report   # also tests the check and rewrites the report
 
 `verify_lines.py` compares the line files with the page they came from. Every shape has to be there exactly once, in the same place and with the same outline. It also compares the line each shape is on with `line_checksums.json`, a record of the last split that was checked.
 
-If a page is reported, look at its debug image and compare it with a printed mushaf before running `verify_lines.py --update`.
+If a page is reported, run `verify_text.py`, then look at the debug image of the page and compare it with a printed mushaf. Once you are sure it is right, `verify_lines.py --update` saves the new split as the checked one. It doesn't check that the lines are right, so a mistake would be saved too.
 
 #### Is everything on the right line?
 
