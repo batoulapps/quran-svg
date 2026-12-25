@@ -12,7 +12,8 @@ on:
 jobs:
   build:
 
-    runs-on: ubuntu-latest
+    # newer versions of Ubuntu do not have Python 3.9
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         python-version: ["3.9", "3.14"]
