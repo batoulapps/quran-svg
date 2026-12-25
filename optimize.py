@@ -1,18 +1,25 @@
 import json
+from decimal import Decimal
 from functools import partial
-from itertools import product
-
-from math import ceil
 from multiprocessing import Pool
 from optparse import Values
+from pathlib import Path
 from xml.dom import minidom, NotFoundErr, Node
-from os import walk, path
-from scour import scour
-from svgelements import Path
-from decimal import Decimal
 
-svg_dir = path.join(path.dirname(path.realpath(__file__)), "svg")
-output_dir = path.join(path.dirname(path.realpath(__file__)), "output")
+from scour import scour
+from svgelements import Path as SvgPath
+
+ROOT_DIR = Path(__file__).resolve().parent
+SVG_DIR = ROOT_DIR / "svg"
+OUTPUT_DIR = ROOT_DIR / "output"
+SURAHS_FILE = ROOT_DIR / "surah.json"
+
+AYAH_NAMESPACE = "https://quranapp.com/svg"
+
+# the first two pages have a shorter, decorated layout
+OPENING_PAGES = (1, 2)
+OPENING_WIDTH, OPENING_HEIGHT = 235, 235
+STANDARD_WIDTH, STANDARD_HEIGHT = 345, 550
 
 
 def is_path(node):
@@ -27,23 +34,10 @@ def is_group(node):
     return node.nodeType == Node.ELEMENT_NODE and node.tagName == "g"
 
 
-def remove_tags(tag_names, doc):
-    for tag_name in tag_names:
-        elements = doc.getElementsByTagName(tag_name)
-        for element in elements:
-            parent = element.parentNode
-            parent.removeChild(element)
-
-
 def remove_nodes(nodes):
     for node in nodes:
         parent = node.parentNode
         parent.removeChild(node)
-
-
-def move_node(node, new_parent):
-    moving_node = node.parentNode.removeChild(node)
-    new_parent.appendChild(moving_node)
 
 
 def adjust_root_transform(node, page_number):
@@ -59,13 +53,27 @@ def set_viewbox(node, width, height):
     node.setAttribute("viewBox", f"0 0 {width} {height}")
 
 
-def optimize_opening_page(doc):
-    set_viewbox(doc.firstChild, 235, 235)
+def count_paths(nodes):
+    return sum(len(node.getElementsByTagName("path")) for node in nodes)
+
+
+def check_layout(is_expected, page_number):
+    # decorations are removed by position, so an unexpected layout could lose text
+    if not is_expected:
+        raise ValueError(f"unexpected layout on page {page_number}")
+
+
+def optimize_opening_page(doc, page_number):
+    set_viewbox(doc.firstChild, OPENING_WIDTH, OPENING_HEIGHT)
 
     root_group = [x for x in doc.firstChild.childNodes if x.tagName == "g"][0]
     root_group.setAttribute("transform", "matrix(1.3333333,0,0,-1.3333333,-136,482)")
 
+    # border, ayah markers, content (text and surah title)
     root_children = root_group.childNodes
+    check_layout(
+        len(root_children) == 3 and count_paths(root_children[-1:]) == 2, page_number
+    )
 
     content_group = root_children[-1]
     content_group.setAttribute("id", "content")
@@ -81,20 +89,26 @@ def optimize_opening_page(doc):
 
 
 def optimize_standard_page(doc, page_number, surahs):
-    set_viewbox(doc.firstChild, 345, 550)
+    set_viewbox(doc.firstChild, STANDARD_WIDTH, STANDARD_HEIGHT)
 
     root_group = [x for x in doc.firstChild.childNodes if x.tagName == "g"][0]
     adjust_root_transform(root_group, page_number)
 
+    # border, page header, ayah markers, any number of empty groups, content
     root_children = root_group.childNodes
+    check_layout(
+        len(root_children) >= 4
+        and count_paths(root_children[3:-1]) == 0
+        and len(root_children[-1].childNodes) == 1,
+        page_number,
+    )
 
     content_group = root_children[-1]
     content_group.setAttribute("id", "content")
     ayah_marker_group = root_children[2]
     ayah_marker_group.setAttribute("id", "ayah_markers")
 
-    content_children = content_group.childNodes
-    decorative_nodes = root_children[0:2] + root_children[3:-1] + content_children[0:-1]
+    decorative_nodes = root_children[0:2] + root_children[3:-1]
 
     # figure out surah header position
     page_surahs = [x for x in surahs if x["pageNumber"] == page_number]
@@ -102,7 +116,10 @@ def optimize_standard_page(doc, page_number, surahs):
         found = get_surah_header_positions(decorative_nodes)
 
         if len(found) != len(page_surahs):
-            raise Exception("surah header count mismatch")
+            raise ValueError(
+                f"found {len(found)} surah headers on page {page_number}, "
+                f"expected {len(page_surahs)}"
+            )
 
         found_sorted = sorted(found, key=lambda pair: pair[1])
         for i in range(len(page_surahs)):
@@ -130,7 +147,7 @@ def get_surah_header_positions(nodes):
             found.extend(get_surah_header_positions(node.childNodes))
         if is_path(node):
             path_definition = node.getAttribute("d")
-            xmin, ymin, xmax, ymax = Path(path_definition).bbox()
+            xmin, ymin, xmax, ymax = SvgPath(path_definition).bbox()
             width, height = xmax - xmin, ymax - ymin
             if round(width) in range(245, 250) and round(height) in range(25, 30):
                 x, y = get_offset(node.parentNode)
@@ -154,7 +171,7 @@ def set_ayah_numbers(doc):
 def get_offset(node, x=0, y=0):
     if node.firstChild is not None and is_path(node.firstChild):
         path_definition = node.firstChild.getAttribute("d")
-        xmin, ymin, xmax, ymax = Path(path_definition).bbox()
+        xmin, ymin, xmax, ymax = SvgPath(path_definition).bbox()
         # use path's bounding box to get the center of the ayah marker
         x += Decimal(xmin + ((xmax - xmin) / 2))
         y += Decimal(ymin + ((ymax - ymin) / 2))
@@ -167,8 +184,10 @@ def get_offset(node, x=0, y=0):
                 x += vals[0]
                 y += vals[1]
             if tr == "matrix":
-                x = vals[0] * x + vals[2] * y + vals[4]
-                y = vals[1] * y + vals[3] * y + vals[5]
+                x, y = (
+                    vals[0] * x + vals[2] * y + vals[4],
+                    vals[1] * x + vals[3] * y + vals[5],
+                )
     except NotFoundErr:
         pass
     except AttributeError:
@@ -214,21 +233,18 @@ def scour_xml(doc):
     return doc
 
 
-def process_file(filename, surahs):
-    print(f"Opening {filename}")
+def process_file(filepath, surahs):
+    print(f"Opening {filepath.name}")
 
-    filepath = path.join(svg_dir, filename)
-    page_number = int(path.splitext(filename)[0])
+    page_number = int(filepath.stem)
 
-    doc = minidom.parse(filepath)
+    doc = minidom.parse(str(filepath))
 
-    if filename in ["001.svg", "002.svg"]:
-        optimize_opening_page(doc)
+    if page_number in OPENING_PAGES:
+        optimize_opening_page(doc, page_number)
         out = None
     else:
         out = optimize_standard_page(doc, page_number, surahs)
-
-    doc.firstChild.setAttribute("xmlns:ayah", "https://quranapp.com")
 
     # remove all clip-path attributes
     all_nodes = doc.getElementsByTagName("*")
@@ -239,29 +255,24 @@ def process_file(filename, surahs):
             pass
 
     doc = scour_xml(doc)
-    doc.firstChild.setAttribute("xmlns:ayah", "https://quranapp.com/svg")
+    doc.firstChild.setAttribute("xmlns:ayah", AYAH_NAMESPACE)
 
     set_ayah_numbers(doc)
 
     out_string = doc.toxml()
     doc.unlink()
 
-    with open(path.join(output_dir, filename), "w") as file:
-        file.write(out_string)
-        print(f"Processed {filename}")
+    (OUTPUT_DIR / filepath.name).write_text(out_string, encoding="utf-8")
+    print(f"Processed {filepath.name}")
 
     return out
 
 
 def optimize_svgs():
-    surahs_file = path.join(path.dirname(path.realpath(__file__)), "surah.json")
-    with open(surahs_file) as fp:
+    with SURAHS_FILE.open(encoding="utf-8") as fp:
         surahs = json.load(fp)
 
-    files = []
-    for (_, _, filenames) in walk(svg_dir):
-        svg_files = [file for file in filenames if file[-4:] == ".svg"]
-        files.extend(svg_files)
+    files = sorted(SVG_DIR.glob("*.svg"))
 
     with Pool() as p:
         updated_surahs = p.map(partial(process_file, surahs=surahs), files)
@@ -270,7 +281,7 @@ def optimize_svgs():
         for surah in page_surahs:
             surahs[surah["number"] - 1] = surah
 
-    with open(path.join(output_dir, "surah.json"), "w") as fp:
+    with (OUTPUT_DIR / "surah.json").open("w", encoding="utf-8") as fp:
         json.dump(surahs, fp, ensure_ascii=False, indent=4, sort_keys=True)
 
 
