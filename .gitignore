@@ -5,3 +5,4 @@ __pycache__/
 venv/
 .editorconfig
 .idea/
+text_check/cache/
