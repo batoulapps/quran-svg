@@ -1,276 +1,417 @@
-import svgpathtools
-from math import floor
-from os import path, mkdir
-import time
-import sys
+import argparse
+import re
+from decimal import Decimal
+from itertools import groupby
+from math import floor, hypot
+from multiprocessing import Pool
+from pathlib import Path
+from typing import NamedTuple
+from xml.etree import ElementTree
 
-debug_mode = False
-svg_dir = path.join(path.dirname(path.realpath(__file__)), "output")
-determinate_ratio = 6
-search_width = 10
+ROOT_DIR = Path(__file__).resolve().parent
+OUTPUT_DIR = ROOT_DIR / "output"
 
+PAGE_COUNT = 604
+ALL_PAGES = range(1, PAGE_COUNT + 1)
+SVG_NAMESPACE = "http://www.w3.org/2000/svg"
 
-def debug_overlay_path(page_offset, line_height, line):
-    line_y = page_offset + (line * line_height)
-    mid = page_offset + ((line - 0.5) * line_height)
-    buffer = line_height / determinate_ratio
+# the first two pages have a shorter, decorated layout
+OPENING_PAGES = (1, 2)
+OPENING_LINES, OPENING_OFFSET = 7, 20
+STANDARD_LINES, STANDARD_OFFSET = 15, 6
 
-    top = page_offset if line == 1 else mid - buffer
-    bottom = mid + (line_height / 2) if line == 15 else mid + buffer
+# how far down its line the middle of the text sits, as a fraction of line height
+TEXT_CENTER = 0.609
+# marks can sit this far from the middle of their own line, in line heights
+MARK_REACH = 0.75
+# shapes shorter than this, in line heights, could be marks rather than letters
+MARK_HEIGHT = 0.25
+# costs of moving between consecutive shapes, see follow_lines
+LINE_CHANGE_COST = 0.2
+SHORT_MOVE_COST = 1.2
+LONG_MOVE_COST = 0.6
+MARK_DISTANCE_WEIGHT = 0.5
+# runs with fewer shapes than this are not a whole line, see find_strays
+STRAY_RUN = 20
+MIN_LINE_HEIGHT = 50
 
-    p = f"M 0,{top} L 345,{top} L 345,{bottom} L 0,{bottom} L 0,{top} M 0,{line_y} L 345,{line_y}"
-    return svgpathtools.parse_path(p)
+DEBUG_COLORS = ("#e6194b", "#0a7d2c", "#1f4fd8", "#e07b00", "#7b1fa2")
 
-
-def indeterminate_path_info(glyph_path, page_offset, line_height):
-    glyph_bounds = glyph_path.bbox()
-    # (xmin, xmax, ymin, ymax)
-    top_y_pos = glyph_bounds[2] - page_offset
-    bottom_y_pos = glyph_bounds[3] - page_offset
-
-    top_line = min(floor(top_y_pos / line_height) + 1, 15)
-    bottom_line = min(floor(bottom_y_pos / line_height) + 1, 15)
-
-    if top_line == bottom_line:
-        if top_y_pos < ((top_line - 0.5) * line_height):
-            top_line = bottom_line - 1
-        else:
-            bottom_line = top_line + 1
-
-    top_distance = top_y_pos - ((top_line - 0.5) * line_height)
-    bottom_distance = ((bottom_line - 0.5) * line_height) - bottom_y_pos
-
-    return glyph_path, (top_line, bottom_line), min(top_distance, bottom_distance)
+TOKEN = re.compile(r"([a-zA-Z])|([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)|([\s,]+)")
+ARGUMENT_COUNTS = {"m": 2, "l": 2, "h": 1, "v": 1, "c": 6, "s": 4, "z": 0}
 
 
-def path_distance(undetermined_path, _path):
-    min_d = 999
-    min_t = 999
-    for i in range(0, 101):
-        t_val = i * 0.01
-        d = undetermined_path.radialrange(_path.point(t_val))[0][0]
-        if d < min_d:
-            min_d = d
-            min_t = t_val
-    return min_d, min_t
+class Shape(NamedTuple):
+    d: str  # path data, moved to an absolute start but otherwise untouched
+    points: list  # points along the outline, in page coordinates
+    transform: str
+    fill: str
+    is_marker: bool
+
+    @property
+    def top(self):
+        return min(y for _, y in self.points)
+
+    @property
+    def bottom(self):
+        return max(y for _, y in self.points)
+
+    @property
+    def middle(self):
+        return (self.top + self.bottom) / 2
+
+    @property
+    def center_x(self):
+        xs = [x for x, _ in self.points]
+        return (min(xs) + max(xs)) / 2
 
 
-def detect_indeterminate_line(glyph_info, lines):
-    top_line = glyph_info[1][0]
-    bottom_line = glyph_info[1][1]
-    glyph_path = glyph_info[0]
-    glyph_box = glyph_path.bbox()
-    glyph_min = glyph_box[0] - search_width
-    glyph_max = glyph_box[1] + search_width
+class Grid(NamedTuple):
+    width: float
+    line_count: int
+    line_height: float
+    offset: float
 
-    if top_line != 1 or bottom_line != 2 or glyph_min < 250:
-        return None, None
+    def center(self, line):
+        return self.offset + (line - 1 + TEXT_CENTER) * self.line_height
 
-    def within_bounds(comparison_path, x_min, x_max):
-        comp = comparison_path.bbox()
-        left_check = x_min <= comp[0] <= x_max
-        right_check = x_min <= comp[1] <= x_max
-        overlap_check = comp[0] <= x_min and comp[1] >= x_max
-        return left_check or right_check or overlap_check
+    def distance(self, y, line):
+        """Distance in line heights from y to the middle of the text on a line."""
+        return abs(y - self.center(line)) / self.line_height
 
-    top_paths = lines[top_line].d().split("M")
-    top_paths = filter(lambda x: len(x.strip()) > 0, top_paths)
-    top_paths = map(lambda x: svgpathtools.parse_path(f"M{x}"), top_paths)
-    top_paths = filter(lambda x: within_bounds(x, glyph_min, glyph_max), top_paths)
-    top_paths = list(top_paths)
+    def is_letter(self, shape):
+        """Whether a shape is tall enough, and placed, to be sure of its line."""
+        if shape.bottom - shape.top < MARK_HEIGHT * self.line_height:
+            return False
+        line = self.nearest_line(shape.middle)
+        return shape.top <= self.center(line) <= shape.bottom
 
-    bottom_paths = lines[bottom_line].d().split("M")
-    bottom_paths = filter(lambda x: len(x.strip()) > 0, bottom_paths)
-    bottom_paths = map(lambda x: svgpathtools.parse_path(f"M{x}"), bottom_paths)
-    bottom_paths = filter(lambda x: within_bounds(x, glyph_min, glyph_max), bottom_paths)
-    bottom_paths = list(bottom_paths)
-
-    def min_distance(undetermined_path, comparison_paths):
-        minimum_distance = 999999999
-        nearest_point = None
-        for _path in comparison_paths:
-            distance, t = path_distance(undetermined_path, _path)
-            if distance < minimum_distance:
-                minimum_distance = distance
-                nearest_point = _path.point(t)
-
-        return minimum_distance, nearest_point
-
-    top_distance, nearest_top_point = min_distance(glyph_path, top_paths)
-    bottom_distance, nearest_bottom_point = min_distance(glyph_path, bottom_paths)
-
-    if top_distance < bottom_distance:
-        return top_line, nearest_top_point
-    else:
-        return bottom_line, nearest_bottom_point
+    def nearest_line(self, y):
+        return min(range(1, self.line_count + 1), key=lambda n: self.distance(y, n))
 
 
-def detect_line_number(glyph_bounds, page_offset, line_height):
-    top_y_pos = glyph_bounds[2] - page_offset
-    bottom_y_pos = glyph_bounds[3] - page_offset
+def parse_commands(d):
+    """Yield (command, arguments) from path data, keeping arguments as strings."""
+    tokens = []
+    position = 0
+    while position < len(d):
+        match = TOKEN.match(d, position)
+        if match is None:
+            raise ValueError(f"cannot read path data at {d[position:position + 20]!r}")
+        if not match.group(3):
+            tokens.append(match.group())
+        position = match.end()
 
-    top_line = min(floor(top_y_pos / line_height) + 1, 15)
-    bottom_line = min(floor(bottom_y_pos / line_height) + 1, 15)
-
-    buffer_height = (line_height / determinate_ratio)
-    top_line_mid = (top_line - 0.5) * line_height
-    bottom_line_mid = (bottom_line - 0.5) * line_height
-
-    top_line_bounds = (top_line_mid + buffer_height, top_line_mid - buffer_height)
-    bottom_line_bounds = (bottom_line_mid + buffer_height, bottom_line_mid - buffer_height)
-
-    # shortcut for line 1 if top of path is above determination point
-    if top_line == 1 and top_y_pos <= top_line_bounds[0]:
-        return top_line
-
-    # shortcut for line 15 if bottom of path is below determination point
-    if bottom_line == 15 and bottom_y_pos >= bottom_line_bounds[1]:
-        return bottom_line
-
-    # check if top or bottom of path is within top line determination bounds
-    if top_line_bounds[0] >= top_y_pos >= top_line_bounds[1] or \
-       top_line_bounds[0] >= bottom_y_pos >= top_line_bounds[1]:
-        return top_line
-
-    # check if top or bottom of path is within bottom line determination bounds
-    if bottom_line_bounds[0] >= top_y_pos >= bottom_line_bounds[1] or \
-       bottom_line_bounds[0] >= bottom_y_pos >= bottom_line_bounds[1]:
-        return bottom_line
-
-    # check if middle of path is within top line determination bounds
-    if top_y_pos <= top_line_bounds[0] and bottom_y_pos >= top_line_bounds[1]:
-        return top_line
-
-    # check if middle of path is within bottom line determination bounds
-    if top_y_pos <= bottom_line_bounds[0] and bottom_y_pos >= bottom_line_bounds[1]:
-        return bottom_line
-
-    return None
+    index = 0
+    command = None
+    while index < len(tokens):
+        if tokens[index].isalpha():
+            command = tokens[index]
+            index += 1
+            if command not in ARGUMENT_COUNTS:
+                raise ValueError(f"unsupported path command {command!r}")
+        elif command in (None, "z"):
+            raise ValueError("path data has numbers without a command")
+        count = ARGUMENT_COUNTS[command]
+        arguments = tokens[index : index + count]
+        if len(arguments) != count or any(a.isalpha() for a in arguments):
+            raise ValueError(f"path command {command!r} is missing numbers")
+        index += count
+        yield command, arguments
+        if command == "m":
+            command = "l"
 
 
-def extract_lines(filepath, page_dir):
-    doc = svgpathtools.Document(filepath)
-    content_group = doc.get_group([None, "content"])
+def curve_points(p0, p1, p2, p3, steps=8):
+    for step in range(1, steps + 1):
+        t = step / steps
+        a, b, c, e = (1 - t) ** 3, 3 * (1 - t) ** 2 * t, 3 * (1 - t) * t**2, t**3
+        yield (
+            a * p0[0] + b * p1[0] + c * p2[0] + e * p3[0],
+            a * p0[1] + b * p1[1] + c * p2[1] + e * p3[1],
+        )
 
-    # bounds are in the format (xmin, xmax, ymin, ymax)
-    page_bounds = doc.paths_from_group(content_group)[0].bbox()
 
-    line_height = (page_bounds[3] - page_bounds[2]) / 15
+def split_path(d):
+    """Split path data into (path data, points) for each separate outline.
 
-    lines = {}
-    debug_lines = {}
-    debug_nodes = {}
-    for line_number in range(1, 16):
-        lines[line_number] = svgpathtools.Path()
-        debug_lines[line_number] = svgpathtools.Path()
-        debug_nodes[line_number] = []
-
-    full_path = svgpathtools.Path()
-    for doc_path in doc.paths():
-        for sub_path in doc_path:
-            full_path.append(sub_path)
-
-    indeterminate_paths = []
-    for _path in full_path.d().split("M"):
-        if len(_path.strip()) > 0:
-            glyph_path = svgpathtools.parse_path(f"M{_path}")
-            line_number = detect_line_number(glyph_path.bbox(), page_bounds[2], line_height)
-            if line_number:
-                for path_command in glyph_path:
-                    lines[line_number].append(path_command)
-            else:
-                indeterminate_paths.append(glyph_path)
-
-    indeterminate_paths = [indeterminate_path_info(p, page_bounds[2], line_height) for p in indeterminate_paths]
-    indeterminate_num = len(indeterminate_paths)
-    print(f"Found {indeterminate_num} indeterminate paths")
-
-    indeterminate_paths.sort(key=lambda x: x[2])
-
-    for i, indeterminate_path in enumerate(indeterminate_paths):
-        start_time = time.time()
-        determination = detect_indeterminate_line(indeterminate_path, lines)
-        if determination[0]:
-            if determination[1]:
-                debug_nodes[determination[0]].append(determination[1])
-            for path_command in indeterminate_path[0]:
-                lines[determination[0]].append(path_command)
-                debug_lines[determination[0]].append(path_command)
-        print(f"Completed {i+1}/{indeterminate_num} path determations in {time.time() - start_time:.2} seconds")
-
-    attribs = {
-        "fill": "#000000",
-        "fill-rule": "evenodd"
-    }
-
-    debug_attribs = {
-        "stroke": "#FF0000",
-        "stroke-width": "0.5",
-        "fill-opacity": "0"
-    }
-
-    svg_attribs = {
-        "xml:space": "preserve",
-        "viewBox": "0 0 345 50",
-        "width": "",
-        "height": ""
-    }
-
-    for svg_line in lines.items():
-        if len(svg_line[1]) == 0:
+    Every command is relative, so only the start of an outline has to change for it to
+    stand alone. Decimal keeps that start exact.
+    """
+    outlines = []
+    x = y = start_x = start_y = Decimal(0)
+    control = None
+    for command, arguments in parse_commands(d):
+        values = [Decimal(a) for a in arguments]
+        here = (float(x), float(y))
+        if command == "m":
+            x, y = x + values[0], y + values[1]
+            start_x, start_y = x, y
+            outlines.append(([f"M{x} {y}"], [(float(x), float(y))]))
+            control = None
             continue
+        if not outlines:
+            raise ValueError("path data does not start with a move")
+        text, points = outlines[-1]
+        if text[-1] == "z":
+            raise ValueError("path data draws after closing without a move")
+        text.append(command + " ".join(arguments))
 
-        line_number = svg_line[0]
-        y_pos = floor(svg_line[1].bbox()[2])
-        svg_attribs["viewBox"] = f"0 {y_pos} 345 50"
-        filename = path.join(page_dir, f"{line_number}.svg")
+        if command == "z":
+            x, y = start_x, start_y
+            control = None
+        elif command in "lhv":
+            dx = values[0] if command in "lh" else 0
+            dy = values[-1] if command in "lv" else 0
+            x, y = x + dx, y + dy
+            for t in (0.25, 0.5, 0.75, 1):
+                points.append(
+                    (here[0] + float(dx) * t, here[1] + float(dy) * t),
+                )
+            control = None
+        else:
+            absolute = [
+                float((x if i % 2 == 0 else y) + v) for i, v in enumerate(values)
+            ]
+            if command == "s":
+                first = (
+                    (2 * here[0] - control[0], 2 * here[1] - control[1])
+                    if control
+                    else here
+                )
+                second, end = tuple(absolute[:2]), tuple(absolute[2:])
+            else:
+                first, second = tuple(absolute[:2]), tuple(absolute[2:4])
+                end = tuple(absolute[4:])
+            points.extend(curve_points(here, first, second, end))
+            control = second
+            x, y = x + values[-2], y + values[-1]
 
-        _paths = [svg_line[1]]
-        _attribs = [attribs]
-        _nodes = []
-        if debug_mode:
-            _nodes = debug_nodes[line_number]
-            if len(debug_lines[line_number]) > 0:
-                _paths.append(debug_lines[line_number])
-                _attribs.append(debug_attribs)
-
-        svgpathtools.wsvg(_paths, filename=filename, attributes=_attribs, svg_attributes=svg_attribs, nodes=_nodes)
-
-    if debug_mode:
-        filename = path.join(page_dir, "debug.svg")
-        debug_paths = [full_path]
-        svg_attribs["viewBox"] = "0 0 345 550"
-        _attribs = [attribs]
-        for line in range(1, 16):
-            debug_paths.append(debug_overlay_path(page_bounds[2], line_height, line))
-            _attribs.append(debug_attribs)
-
-        svgpathtools.wsvg(debug_paths, filename=filename, attributes=_attribs, svg_attributes=svg_attribs, )
+    return [("".join(text), points) for text, points in outlines]
 
 
-def process_svg_file(page):
-    start_time = time.time()
+def parse_transform(transform):
+    match = re.fullmatch(r"(matrix|translate)\(([^)]*)\)", transform.strip())
+    if match is None:
+        raise ValueError(f"unsupported transform {transform!r}")
+    values = [float(v) for v in re.split(r"[\s,]+", match.group(2).strip())]
+    if match.group(1) == "translate":
+        return (1, 0, 0, 1, values[0], values[1] if len(values) > 1 else 0)
+    return tuple(values)
 
-    svg_file = f"{page_number:03}.svg"
-    filepath = path.join(svg_dir, svg_file)
-    page_dir = path.join(svg_dir, svg_file.replace(".svg", ""))
 
-    if not path.exists(page_dir):
-        mkdir(page_dir)
+def apply_transforms(points, transforms):
+    for transform in reversed(transforms):
+        a, b, c, d, e, f = parse_transform(transform)
+        points = [(a * x + c * y + e, b * x + d * y + f) for x, y in points]
+    return points
 
-    extract_lines(filepath, page_dir)
 
-    print(f"page {svg_file} finished in {(time.time() - start_time) / 60:.2} minutes")
+def read_shapes(root):
+    """Return every separate outline on the page, in file order."""
+    shapes = []
+
+    def visit(node, transforms, is_marker):
+        if node.get("transform"):
+            transforms = transforms + [node.get("transform")]
+        is_marker = is_marker or node.get("id") == "ayah_markers"
+        if node.tag == f"{{{SVG_NAMESPACE}}}path":
+            if node.get("fill-rule") != "evenodd":
+                raise ValueError("expected every path to use the evenodd fill rule")
+            for d, points in split_path(node.get("d")):
+                shapes.append(
+                    Shape(
+                        d,
+                        apply_transforms(points, transforms),
+                        " ".join(transforms),
+                        node.get("fill"),
+                        is_marker,
+                    )
+                )
+        for child in node:
+            visit(child, transforms, is_marker)
+
+    visit(root, [], False)
+    return shapes
+
+
+def follow_lines(shapes, grid):
+    """Assign lines by following file order.
+
+    Shapes are stored line by line, so a mark sitting between two lines belongs to the
+    line being drawn at that point in the file. This finds the cheapest sequence of
+    lines, given that:
+
+    - letters should be close to the middle of their line, marks only within reach
+    - moving to another line should come with a jump across the page, and staying on
+      the same line should not
+    """
+    numbers = range(1, grid.line_count + 1)
+
+    def position_cost(shape, is_letter, line):
+        distance = grid.distance(shape.middle, line)
+        if is_letter or distance > MARK_REACH:
+            return distance**2
+        return MARK_DISTANCE_WEIGHT * distance**2
+
+    costs = None
+    history = []
+    for i, shape in enumerate(shapes):
+        is_letter = grid.is_letter(shape)
+        position = {n: position_cost(shape, is_letter, n) for n in numbers}
+        if costs is None:
+            costs = position
+            continue
+        jump = min(1, abs(shape.center_x - shapes[i - 1].center_x) / grid.width)
+        best = min(costs, key=costs.get)
+        change = costs[best] + LINE_CHANGE_COST + SHORT_MOVE_COST * (1 - jump)
+        stay = {n: costs[n] + LONG_MOVE_COST * jump for n in numbers}
+        history.append({n: n if stay[n] <= change else best for n in numbers})
+        costs = {n: min(stay[n], change) + position[n] for n in numbers}
+
+    line = min(costs, key=costs.get)
+    lines = [line]
+    for previous in reversed(history):
+        line = previous[line]
+        lines.append(line)
+    return lines[::-1]
+
+
+def find_strays(lines):
+    """Return indexes of shapes stored apart from the rest of their line."""
+    strays = []
+    for _, group in groupby(range(len(lines)), key=lambda i: lines[i]):
+        indexes = list(group)
+        if len(indexes) < STRAY_RUN:
+            strays.extend(indexes)
+    return strays
+
+
+def nearest_letter_line(shape, letters, grid):
+    """Return the line of the closest letter within reach of a mark."""
+    nearest = None
+    for letter, line in letters:
+        if grid.distance(shape.middle, line) > MARK_REACH:
+            continue
+        distance = min(
+            hypot(px - qx, py - qy)
+            for px, py in letter.points
+            for qx, qy in shape.points
+        )
+        if nearest is None or distance < nearest[0]:
+            nearest = (distance, line)
+    return nearest[1]
+
+
+def assign_lines(shapes, grid):
+    lines = follow_lines(shapes, grid)
+    letters = [(s, line) for s, line in zip(shapes, lines) if grid.is_letter(s)]
+    for i in find_strays(lines):
+        if not grid.is_letter(shapes[i]):
+            lines[i] = nearest_letter_line(shapes[i], letters, grid)
+    return lines
+
+
+def page_grid(root, page_number):
+    _, _, width, height = map(float, root.get("viewBox").split())
+    if page_number in OPENING_PAGES:
+        line_count, offset = OPENING_LINES, OPENING_OFFSET
+    else:
+        line_count, offset = STANDARD_LINES, STANDARD_OFFSET
+    return Grid(width, line_count, (height - offset * 2) / line_count, offset)
+
+
+def split_page(root, page_number):
+    """Return {line number: shapes} for a page."""
+    grid = page_grid(root, page_number)
+    shapes = read_shapes(root)
+    text = [shape for shape in shapes if not shape.is_marker]
+    markers = [shape for shape in shapes if shape.is_marker]
+
+    lines = {n: [] for n in range(1, grid.line_count + 1)}
+    for shape, line in zip(text, assign_lines(text, grid)):
+        lines[line].append(shape)
+    for shape in markers:
+        lines[grid.nearest_line(shape.middle)].append(shape)
+
+    empty = [n for n, line_shapes in lines.items() if not line_shapes]
+    if empty:
+        raise ValueError(f"nothing found on lines {empty} of page {page_number}")
+    if sum(map(len, lines.values())) != len(shapes):
+        raise ValueError(f"lost shapes on page {page_number}")
+    return lines
+
+
+def render(shapes, view_box, color=None):
+    # outlines sharing a transform stay in one path so that holes are still cut out
+    paths = []
+    for (transform, fill), group in groupby(
+        shapes, key=lambda s: (s.transform, s.fill)
+    ):
+        d = "".join(shape.d for shape in group)
+        paths.append(
+            f'<path transform="{transform}" fill="{color or fill}" '
+            f'fill-rule="evenodd" d="{d}"/>'
+        )
+    return (
+        f'<svg xmlns="{SVG_NAMESPACE}" version="1.1" viewBox="{view_box}">'
+        f"{''.join(paths)}</svg>"
+    )
+
+
+def process_page(page_number, debug=False):
+    root = ElementTree.parse(str(OUTPUT_DIR / f"{page_number:03}.svg")).getroot()
+    lines = split_page(root, page_number)
+
+    page_dir = OUTPUT_DIR / f"{page_number:03}"
+    page_dir.mkdir(exist_ok=True)
+    width = root.get("viewBox").split()[2]
+
+    for number, shapes in lines.items():
+        top = floor(min(shape.top for shape in shapes))
+        bottom = max(shape.bottom for shape in shapes)
+        height = max(MIN_LINE_HEIGHT, floor(bottom - top) + 1)
+        svg = render(shapes, f"0 {top} {width} {height}")
+        (page_dir / f"{number}.svg").write_text(svg, encoding="utf-8")
+
+    if debug:
+        colored = [
+            render(shapes, "", DEBUG_COLORS[n % len(DEBUG_COLORS)])
+            for n, shapes in lines.items()
+        ]
+        paths = "".join(re.sub(r"</?svg[^>]*>", "", svg) for svg in colored)
+        (page_dir / "debug.svg").write_text(
+            f'<svg xmlns="{SVG_NAMESPACE}" viewBox="{root.get("viewBox")}">{paths}</svg>',
+            encoding="utf-8",
+        )
+
+
+def split_pages(pages=ALL_PAGES, debug=False):
+    with Pool() as pool:
+        pool.starmap(process_page, [(n, debug) for n in pages])
+
+
+def page_number_argument(value):
+    number = int(value)
+    if not 1 <= number <= PAGE_COUNT:
+        raise argparse.ArgumentTypeError(f"must be from 1 to {PAGE_COUNT}")
+    return number
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Split pages into one SVG per line.")
+    parser.add_argument(
+        "pages", nargs="*", type=page_number_argument, help="defaults to every page"
+    )
+    parser.add_argument(
+        "--debug", action="store_true", help="also save each page colored by line"
+    )
+    args = parser.parse_args()
+
+    pages = args.pages or ALL_PAGES
+    split_pages(pages, args.debug)
+    print(f"Split {len(pages)} pages")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 2:
-        try:
-            page_number = int(sys.argv[1])
-            if page_number > 604 or page_number < 1:
-                raise ValueError('Page number out of bounds')
-            process_svg_file(page_number)
-        except ValueError:
-            print("Invalid page number, must be an integer from 1 to 604")
-    else:
-        print("Usage: line_split.py PAGE_NUMBER")
+    main()
